@@ -72,6 +72,7 @@ Progress goes to stderr. stdout lists the files written, one per line, so it's e
 | `-r, --recursive` | Include subfolders |
 | `--force` | Redo files that already have a transcript |
 | `--words` | Word-level timestamps in the `.json` |
+| `--no-dash` | Don't open the live stats window |
 | `--check` | Show the hardware and settings detected, then exit |
 
 Advanced options: `-b/--batch-size` (default is picked from your VRAM), `--beam`, `--device`,
@@ -82,6 +83,15 @@ Advanced options: `-b/--batch-size` (default is picked from your VRAM), `--beam`
 > (WER rose from 0.8% to 1.3–9.9%). Murmur leaves it off by default. Only use it if a transcript
 > misspells key names, and compare the result. (`--hotwords` was even worse, at 12–27% WER, so it
 > isn't offered.)
+
+### Live dashboard
+
+While Murmur runs, a small window opens with real-time stats: the current file and a progress ring,
+speed now (x realtime) with its average and peak, word count, audio done, elapsed time, scrolling graphs
+of transcription rate, GPU load and total words, GPU memory and temperature, the transcript as it appears,
+and a list of finished files. It is served only on `127.0.0.1` (nothing leaves your computer), uses an
+Edge or Chrome app window if one is installed (otherwise your default browser), and never stops a
+transcription if it can't start. Turn it off with `--no-dash` or `MURMUR_NO_DASH=1`.
 
 ### Speaker labels
 

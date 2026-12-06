@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Live dashboard: a small local window with real-time speed, word count, current file, GPU stats and
+  scrolling graphs while a run is in progress. `--no-dash` or `MURMUR_NO_DASH=1` turns it off.
 - `-s/--speakers` labels who is speaking (`Speaker 1`, `Speaker 2`, ...) in every output format, and
   `-n/--num-speakers` fixes the speaker count. Runs offline on the CPU with sherpa-onnx (optional
   `murmur[speakers]` extra), in parallel with GPU transcription.

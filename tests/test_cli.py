@@ -214,3 +214,39 @@ def test_cluster_merges_same_voice_and_folds_tiny_speakers():
 def test_join_merges_neighbouring_turns_of_same_speaker():
     from murmur import speakers
     assert speakers._join([(0, 1, 0), (1.2, 2, 0), (2.1, 3, 1), (5, 6, 1)]) == [(0, 2, 0), (2.1, 3, 1), (5, 6, 1)]
+
+
+# ---------------------------------------------------------------- live dashboard
+
+def test_dash_tracks_words_progress_and_files():
+    from murmur.dash import Dash
+    d = Dash("m", "cuda", 2)
+    d.file_start(1, "a.m4a", 100.0)
+    d.segment(0, 10, "one two three")
+    d.segment(10, 20, "four five")
+    s = d.snapshot()
+    assert (s["words"], s["segments"], s["audio_pos"], s["file"], s["files_total"]) == (5, 2, 20, "a.m4a", 2)
+    assert s["recent"][-1]["text"] == "four five"
+    d.file_done(100.0, 2.0)
+    d.file_start(2, "b.m4a", 50.0)
+    s = d.snapshot()
+    assert s["words"] == 0 and s["total_words"] == 5 and s["total_audio"] == 100.0
+    assert s["done"][0]["rt"] == 50.0
+
+
+def test_dash_serves_state_and_page_on_localhost_only():
+    import urllib.request
+    from murmur.dash import Dash
+    d = Dash("m", "cpu", 1)
+    url = d.start(open_window=False)
+    try:
+        assert "MURMUR" in urllib.request.urlopen(url, timeout=5).read().decode()
+        d.file_start(1, "x.wav", 10.0)
+        state = json.loads(urllib.request.urlopen(url + "state", timeout=5).read())
+        assert state["file"] == "x.wav" and state["phase"] == "transcribing"
+        req = urllib.request.Request(url + "state", headers={"Host": "evil.example"})
+        with pytest.raises(Exception):
+            urllib.request.urlopen(req, timeout=5)
+        assert url.startswith("http://127.0.0.1:")
+    finally:
+        d.stop()

@@ -346,6 +346,7 @@ def transcribe_audio(pipeline, audio, args, model_name: str) -> tuple[list[dict]
         kwargs.update(condition_on_previous_text=False, vad_parameters=dict(min_silence_duration_ms=500))
     seg_iter, info = pipeline.transcribe(audio, **kwargs)
 
+    dash = getattr(args, "dash", None)
     segments: list[dict] = []
     last_report = time.perf_counter()
     for s in seg_iter:
@@ -354,6 +355,8 @@ def transcribe_audio(pipeline, audio, args, model_name: str) -> tuple[list[dict]
             item["words"] = [{"start": round(w.start, 2), "end": round(w.end, 2), "word": w.word,
                               "p": round(w.probability, 3)} for w in s.words]
         segments.append(item)
+        if dash:
+            dash.segment(item["start"], item["end"], item["text"])
         now = time.perf_counter()
         if now - last_report > 5 and info.duration:
             log(f"   ... {fmt_ts(s.end)} / {fmt_ts(info.duration)} ({s.end / info.duration:.0%})")
@@ -418,6 +421,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force", action="store_true", help="redo files that already have a transcript")
     ap.add_argument("--check", action="store_true", help="show detected hardware and settings, then exit")
     ap.add_argument("--version", action="version", version=f"murmur {__version__}")
+    ap.add_argument("--no-dash", action="store_true",
+                    help="don't open the live stats window (or set MURMUR_NO_DASH=1)")
     adv = ap.add_argument_group("advanced")
     adv.add_argument("-b", "--batch-size", type=int, help="chunks per GPU batch (default: picked from VRAM); "
                                                           "1 = sequential mode")
@@ -478,9 +483,23 @@ def run(args) -> int:
     pending = prefetch.submit(prepare_audio, todo[0], batched)
     diar_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diarize")
 
+    args.dash = None
+    if not args.no_dash and not os.environ.get("MURMUR_NO_DASH"):
+        global _DASH
+        try:
+            from .dash import Dash
+            _DASH = args.dash = Dash(model_name, "", len(todo))
+            args.dash.phase("loading model")
+            log(f"-> live dashboard: {args.dash.start(open_window=not os.environ.get('MURMUR_DASH_NO_OPEN'))}")
+        except Exception as e:  # the dashboard is a nicety; never let it stop a transcription
+            log(f"   (dashboard unavailable: {e})")
+            _DASH = args.dash = None
+
     from faster_whisper import BatchedInferencePipeline
     model, device = load_model(model_name, args.device, args.compute_type)
     pipeline = BatchedInferencePipeline(model=model) if batched else model
+    if args.dash:
+        args.dash.phase("ready", device=device)
     if device == "cpu" and batched and args.batch_size > 4:
         args.batch_size = 4
 
@@ -501,6 +520,8 @@ def run(args) -> int:
             log(f"!! could not read {f.name}: {err}")
             failures += 1
             continue
+        if args.dash:
+            args.dash.file_start(i, f.name, len(audio) / SR)
         # Who-spoke-when runs on the CPU while the GPU transcribes.
         turns_job = diar_pool.submit(speakers.diarize, diarizer, audio) if diarizer else None
         try:
@@ -515,6 +536,8 @@ def run(args) -> int:
                 failures += 1
                 continue
         if turns_job:
+            if args.dash:
+                args.dash.labelling(True)
             try:
                 segments, meta["speakers"] = speakers.assign(segments, turns_job.result())
                 if not meta["speakers"]:
@@ -524,6 +547,8 @@ def run(args) -> int:
         del audio
         dt = time.perf_counter() - t
         meta["elapsed_s"] = round(dt, 1)
+        if args.dash:
+            args.dash.file_done(meta["duration"], dt, meta.get("speakers", 0))
         written = write_outputs(f, stems[f], segments, meta, formats, keep_words=args.words)
         total_audio += meta["duration"]
         log(f"   done: {fmt_ts(meta['duration'])} audio in {dt:.1f}s "
@@ -533,6 +558,8 @@ def run(args) -> int:
 
     prefetch.shutdown()
     diar_pool.shutdown()
+    if args.dash:
+        args.dash.finish()
     if diarizer:
         diarizer.close()
     wall = time.perf_counter() - t_run
@@ -540,6 +567,9 @@ def run(args) -> int:
         log(f"== {len(todo) - failures}/{len(todo)} files, {fmt_ts(total_audio)} of audio in {wall:.0f}s "
             f"({total_audio / wall:.0f}x realtime)")
     return 1 if failures else 0
+
+
+_DASH = None  # the live dashboard, if one is running
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -561,3 +591,6 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         log("\ninterrupted")
         return 130
+    finally:
+        if _DASH:
+            _DASH.stop()
