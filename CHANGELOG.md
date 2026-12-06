@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `-s/--speakers` labels who is speaking (`Speaker 1`, `Speaker 2`, ...) in every output format, and
+  `-n/--num-speakers` fixes the speaker count. Runs offline on the CPU with sherpa-onnx (optional
+  `murmur[speakers]` extra), in parallel with GPU transcription.
+
 ## 0.1.0 (2026-11-14)
 
 First release.

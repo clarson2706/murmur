@@ -137,3 +137,80 @@ def test_version_flag(capsys):
     with pytest.raises(SystemExit):
         cli.main(["--version"])
     assert __version__ in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- speaker labels
+
+def _words(text, start, step=0.5):
+    out = []
+    for i, w in enumerate(text.split()):
+        out.append({"start": start + i * step, "end": start + (i + 1) * step - 0.05,
+                    "word": ("" if i == 0 else " ") + w, "p": 1.0})
+    return out
+
+
+def test_assign_splits_segment_where_voice_changes_and_numbers_by_appearance():
+    from murmur import speakers
+    words = _words("hello there everyone", 0) + _words("thanks for having me", 2.0)
+    segs = [{"start": 0, "end": 4, "text": "x", "words": words}]
+    turns = [(0, 1.95, 7), (2.0, 4.0, 3)]  # raw ids are arbitrary
+    out, n = speakers.assign(segs, turns)
+    assert n == 2
+    assert [(s["speaker"], s["text"]) for s in out] == [
+        ("Speaker 1", "hello there everyone"), ("Speaker 2", "thanks for having me")]
+
+
+def test_assign_absorbs_one_word_blip_and_uses_nearest_turn_in_gaps():
+    from murmur import speakers
+    words = _words("one two three four five", 0)
+    segs = [{"start": 0, "end": 2.5, "text": "x", "words": words}]
+    # the third word falls in a sliver labelled as another speaker; the fifth is in a gap after the turn
+    turns = [(0, 1.0, 0), (1.0, 1.5, 1), (1.5, 2.0, 0)]
+    out, n = speakers.assign(segs, turns)
+    assert n == 1 and len(out) == 1 and out[0]["speaker"] == "Speaker 1"
+    assert out[0]["text"] == "one two three four five"
+
+
+def test_assign_without_turns_leaves_segments_alone():
+    from murmur import speakers
+    segs = [{"start": 0, "end": 1, "text": "hi"}]
+    assert speakers.assign(segs, []) == (segs, 0)
+
+
+def test_speaker_output_formats(tmp_path):
+    segs = [{"start": 0, "end": 2, "text": "Hello.", "speaker": "Speaker 1"},
+            {"start": 2.2, "end": 4, "text": "Hi there.", "speaker": "Speaker 2"}]
+    info = {"duration": 4, "language": "en", "language_probability": 1.0, "model": "m", "speakers": 2}
+    files = cli.write_outputs(tmp_path / "a.wav", tmp_path / "a", segs, info, {"md", "txt", "srt", "json"})
+    by_ext = {f.suffix: f.read_text(encoding="utf-8") for f in files}
+    assert "**Speaker 1:** Hello." in by_ext[".md"] and "- Speakers: 2" in by_ext[".md"]
+    assert by_ext[".txt"] == "Speaker 1: Hello.\n\nSpeaker 2: Hi there.\n"
+    assert "Speaker 2: Hi there." in by_ext[".srt"]
+    assert json.loads(by_ext[".json"])["segments"][1]["speaker"] == "Speaker 2"
+
+
+def test_no_speaker_labels_when_not_requested(tmp_path):
+    segs = [{"start": 0, "end": 2, "text": "Hello."}]
+    info = {"duration": 2, "language": "en", "language_probability": 1.0, "model": "m"}
+    files = cli.write_outputs(tmp_path / "a.wav", tmp_path / "a", segs, info, {"md", "txt"})
+    assert all("Speaker" not in f.read_text(encoding="utf-8") for f in files)
+
+
+def test_cluster_merges_same_voice_and_folds_tiny_speakers():
+    import numpy as np
+    from murmur import speakers
+    a, b = np.array([1, 0, 0], dtype=np.float32), np.array([0, 1, 0], dtype=np.float32)
+    near_a = np.array([0.95, 0.1, 0], dtype=np.float32)
+    near_a /= np.linalg.norm(near_a)
+    tiny = np.array([0.3, 0.3, 0.9], dtype=np.float32)
+    tiny /= np.linalg.norm(tiny)
+    embs = np.stack([a, b, near_a, tiny])
+    w = np.array([60.0, 50.0, 20.0, 2.0])
+    g = speakers._cluster(embs, w, 0, 0.55, 6.0)
+    assert g[0] == g[2] and g[0] != g[1] and len(set(g)) == 2  # tiny folded into a neighbour
+    assert len(set(speakers._cluster(embs, w, 3, 0.55, 0))) == 3  # exact count wins
+
+
+def test_join_merges_neighbouring_turns_of_same_speaker():
+    from murmur import speakers
+    assert speakers._join([(0, 1, 0), (1.2, 2, 0), (2.1, 3, 1), (5, 6, 1)]) == [(0, 2, 0), (2.1, 3, 1), (5, 6, 1)]

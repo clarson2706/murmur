@@ -173,7 +173,7 @@ def collect_inputs(paths: list[str], recursive: bool) -> list[Path]:
 
 
 def paragraphs(segments: list[dict], gap: float = 2.0, max_len: float = 75.0) -> list[dict]:
-    """Group segments into readable paragraphs: break on pauses, or on length at a sentence end."""
+    """Group segments into readable paragraphs: break on speaker changes, pauses, or length at a sentence end."""
     paras: list[dict] = []
     cur: dict | None = None
     for seg in segments:
@@ -184,11 +184,14 @@ def paragraphs(segments: list[dict], gap: float = 2.0, max_len: float = 75.0) ->
             pause = seg["start"] - cur["end"]
             length = cur["end"] - cur["start"]
             sentence_end = cur["text"].rstrip().endswith((".", "?", "!"))
-            if pause >= gap or (length >= max_len and sentence_end) or length >= max_len * 2:
+            if (seg.get("speaker") != cur.get("speaker") or pause >= gap
+                    or (length >= max_len and sentence_end) or length >= max_len * 2):
                 paras.append(cur)
                 cur = None
         if cur is None:
             cur = {"start": seg["start"], "end": seg["end"], "text": text}
+            if seg.get("speaker"):
+                cur["speaker"] = seg["speaker"]
         else:
             cur["end"] = seg["end"]
             cur["text"] += " " + text
@@ -201,9 +204,11 @@ def cues(segments: list[dict], max_dur: float = 6.0, max_chars: int = 84) -> lis
     """Subtitle-sized cues built from word timings: at most ~6 s / 2 lines, preferring sentence ends."""
     out: list[dict] = []
     for seg in segments:
+        who = {"speaker": seg["speaker"]} if seg.get("speaker") else {}
         words = seg.get("words")
         if not words:
-            out.append({"start": seg["start"], "end": seg["end"], "text": seg["text"].strip()})
+            out.append({"start": seg["start"], "end": seg["end"], "text": seg["text"].strip(),
+                        **who})
             continue
         cur: list[dict] = []
         for w in words:
@@ -212,12 +217,13 @@ def cues(segments: list[dict], max_dur: float = 6.0, max_chars: int = 84) -> lis
                 dur = w["end"] - cur[0]["start"]
                 if dur > max_dur or len(text) + len(w["word"]) > max_chars or (
                         text.endswith((".", "?", "!")) and w["start"] - cur[0]["start"] > 1.5):
-                    out.append({"start": cur[0]["start"], "end": cur[-1]["end"], "text": text})
+                    out.append({"start": cur[0]["start"], "end": cur[-1]["end"], "text": text,
+                                **who})
                     cur = []
             cur.append(w)
         if cur:
             out.append({"start": cur[0]["start"], "end": cur[-1]["end"],
-                        "text": "".join(x["word"] for x in cur).strip()})
+                        "text": "".join(x["word"] for x in cur).strip(), **who})
     return [c for c in out if c["text"]]
 
 
@@ -239,6 +245,18 @@ def write_outputs(src: Path, stem: Path, segments: list[dict], info: dict, forma
     written: list[Path] = []
     paras = paragraphs(segments)
 
+    def who(x: dict) -> str:
+        return f"{x['speaker']}: " if x.get("speaker") else ""
+
+    def labelled(items: list[dict]) -> list[str]:
+        """Subtitle text, with the speaker named where it changes."""
+        prev, out = None, []
+        for c in items:
+            sp = c.get("speaker")
+            out.append((f"{sp}: " if sp and sp != prev else "") + c["text"])
+            prev = sp or prev
+        return out
+
     def emit(ext: str, text: str) -> None:
         p = Path(f"{stem}.{ext}")
         p.write_text(text, encoding="utf-8")
@@ -249,19 +267,22 @@ def write_outputs(src: Path, stem: Path, segments: list[dict], info: dict, forma
                 f"- Duration: {fmt_ts(info['duration'])}\n"
                 f"- Language: {info['language']} ({info['language_probability']:.0%})\n"
                 f"- Model: {info['model']}\n"
+                + (f"- Speakers: {info['speakers']}\n" if info.get("speakers") else "") +
                 f"- Transcribed: {time.strftime('%Y-%m-%d %H:%M')} with Murmur {__version__}\n\n")
-        emit("md", head + "\n\n".join(f"**[{fmt_ts(x['start'])}]** {x['text']}" for x in paras) + "\n")
+        emit("md", head + "\n\n".join(
+            f"**[{fmt_ts(x['start'])}]** " + (f"**{x['speaker']}:** " if x.get("speaker") else "") + x["text"]
+            for x in paras) + "\n")
     if "txt" in formats:
-        emit("txt", "\n\n".join(x["text"] for x in paras) + "\n")
+        emit("txt", "\n\n".join(who(x) + x["text"] for x in paras) + "\n")
     if "srt" in formats or "vtt" in formats:
         subs = cues(segments)
         if "srt" in formats:
-            emit("srt", "\n".join(f"{i}\n{fmt_ts(c['start'], True)} --> {fmt_ts(c['end'], True)}\n{c['text']}\n"
-                                  for i, c in enumerate(subs, 1)))
+            emit("srt", "\n".join(f"{i}\n{fmt_ts(c['start'], True)} --> {fmt_ts(c['end'], True)}\n{txt}\n"
+                                  for i, (c, txt) in enumerate(zip(subs, labelled(subs)), 1)))
         if "vtt" in formats:
             emit("vtt", "WEBVTT\n\n" + "\n".join(
                 f"{fmt_ts(c['start'], True).replace(',', '.')} --> {fmt_ts(c['end'], True).replace(',', '.')}\n"
-                f"{c['text']}\n" for c in subs))
+                f"{txt}\n" for c, txt in zip(subs, labelled(subs))))
     if "json" in formats:
         segs = segments if keep_words else [{k: v for k, v in s.items() if k != "words"} for s in segments]
         emit("json", json.dumps({"source": src.name, **info, "segments": segs}, indent=1, ensure_ascii=False))
@@ -387,6 +408,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-l", "--language", default="en", help="language code, or 'auto' to detect (default: en)")
     ap.add_argument("-f", "--formats", default="md,txt,json", help="comma list of md,txt,json,srt,vtt "
                                                                   "(default: md,txt,json)")
+    ap.add_argument("-s", "--speakers", action="store_true",
+                    help="label who is speaking (Speaker 1, Speaker 2, ...). Needs: pip install \"murmur[speakers]\"")
+    ap.add_argument("-n", "--num-speakers", type=int, metavar="N",
+                    help="exact number of speakers, if you know it (implies -s; more accurate than guessing)")
     ap.add_argument("--fast", action="store_true", help="greedy decoding and bigger batches: ~10%% faster")
     ap.add_argument("--words", action="store_true", help="add word-level timestamps to the json output")
     ap.add_argument("-r", "--recursive", action="store_true", help="include subfolders")
@@ -412,7 +437,9 @@ def run(args) -> int:
         log(f"!! unknown format(s): {', '.join(sorted(unknown)) or '(none)'}; use md,txt,json,srt,vtt")
         return 2
     model_name = MODEL_ALIASES.get(args.model, args.model)
-    args.need_words = args.words or bool(formats & {"srt", "vtt"})  # subtitles are cut from word timings
+    # subtitles are cut from word timings, and speaker changes are placed on them too
+    args.speakers = args.speakers or args.num_speakers is not None
+    args.need_words = args.words or args.speakers or bool(formats & {"srt", "vtt"})
 
     files = collect_inputs(args.inputs, args.recursive)
     if not files:
@@ -427,6 +454,15 @@ def run(args) -> int:
     if not todo:
         return 0
 
+    diarizer = None
+    if args.speakers:
+        from . import speakers
+        try:
+            diarizer = speakers.make_diarizer(args.num_speakers or 0, log=log)
+        except Exception as e:  # missing package, or the model download failed
+            log(f"!! speaker labels unavailable: {e}")
+            return 2
+
     register_cuda_libs()
     g = gpu_info() if args.device != "cpu" else None
     if args.beam is None:
@@ -440,6 +476,7 @@ def run(args) -> int:
     # Decode + VAD the first file while the model loads, then each next file while the GPU works.
     prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
     pending = prefetch.submit(prepare_audio, todo[0], batched)
+    diar_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diarize")
 
     from faster_whisper import BatchedInferencePipeline
     model, device = load_model(model_name, args.device, args.compute_type)
@@ -464,6 +501,8 @@ def run(args) -> int:
             log(f"!! could not read {f.name}: {err}")
             failures += 1
             continue
+        # Who-spoke-when runs on the CPU while the GPU transcribes.
+        turns_job = diar_pool.submit(speakers.diarize, diarizer, audio) if diarizer else None
         try:
             segments, meta = transcribe_audio(pipeline, audio, args, model_name)
         except Exception as e:
@@ -475,6 +514,13 @@ def run(args) -> int:
                 log(f"!! failed: {f.name}: {e}")
                 failures += 1
                 continue
+        if turns_job:
+            try:
+                segments, meta["speakers"] = speakers.assign(segments, turns_job.result())
+                if not meta["speakers"]:
+                    log("   no speech found to label")
+            except Exception as e:
+                log(f"!! could not label speakers for {f.name}: {e}")
         del audio
         dt = time.perf_counter() - t
         meta["elapsed_s"] = round(dt, 1)
@@ -486,6 +532,9 @@ def run(args) -> int:
             print(w, flush=True)  # stdout = the files written, one per line, easy for scripts to parse
 
     prefetch.shutdown()
+    diar_pool.shutdown()
+    if diarizer:
+        diarizer.close()
     wall = time.perf_counter() - t_run
     if total_audio and wall:
         log(f"== {len(todo) - failures}/{len(todo)} files, {fmt_ts(total_audio)} of audio in {wall:.0f}s "

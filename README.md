@@ -66,6 +66,8 @@ Progress goes to stderr. stdout lists the files written, one per line, so it's e
 | `-f, --formats` | Any of `md,txt,json,srt,vtt` (default `md,txt,json`) |
 | `-m, --model` | `turbo` (default), `large-v3`, or any faster-whisper model name or path |
 | `-l, --language` | Language code, or `auto` (default `en`) |
+| `-s, --speakers` | Label who is speaking (`Speaker 1`, `Speaker 2`, ...). See [Speaker labels](#speaker-labels) |
+| `-n, --num-speakers N` | Exact number of speakers, if you know it (implies `-s`) |
 | `--fast` | Greedy decoding and bigger batches |
 | `-r, --recursive` | Include subfolders |
 | `--force` | Redo files that already have a transcript |
@@ -80,6 +82,30 @@ Advanced options: `-b/--batch-size` (default is picked from your VRAM), `--beam`
 > (WER rose from 0.8% to 1.3–9.9%). Murmur leaves it off by default. Only use it if a transcript
 > misspells key names, and compare the result. (`--hotwords` was even worse, at 12–27% WER, so it
 > isn't offered.)
+
+### Speaker labels
+
+```sh
+murmur meeting.m4a -s              # label speakers, working out how many there are
+murmur interview.m4a -n 2          # exactly two speakers (more accurate when you know)
+```
+
+Needs the extra package: `uv tool install --with sherpa-onnx git+https://github.com/clarson2706/murmur`
+(or `pip install "murmur[speakers]"`). The first run downloads two small models (~45 MB) from GitHub;
+no account or token is needed, and after that it works offline.
+
+Speakers are numbered in the order they first talk, and the labels appear in every format:
+`**[0:19]** **Speaker 1:** ...` in `.md`, `Speaker 1: ...` in `.txt`, a `speaker` field per segment in
+`.json`, and a prefix wherever the speaker changes in `.srt`/`.vtt`. Paragraphs also break at each change.
+A segment is split mid-sentence if the voice changes inside it.
+
+Things to know:
+
+- It runs on the CPU, alongside the GPU transcription, at roughly 15x realtime: a 40-minute recording
+  takes about 2.5 minutes in total instead of 25 seconds. Other files in a batch keep going meanwhile.
+- It tells voices apart; it doesn't know names. Rename `Speaker 1` yourself when you read it.
+- Quality depends on the audio. Clear, close microphones work best. In a noisy room a speaker can be split
+  in two, or two similar voices merged. If you know the head count, `-n` helps a lot.
 
 ### Output
 

@@ -25,6 +25,9 @@ dependencies = [
     "nvidia-cudnn-cu12>=9,<10; sys_platform != 'darwin'",
 ]
 
+[project.optional-dependencies]
+speakers = ["sherpa-onnx>=1.12", "numpy"]   # `murmur -s`: who is speaking, offline
+
 [project.scripts]
 murmur = "murmur.cli:main"
 
