@@ -90,7 +90,7 @@ While Murmur runs, a small window opens with real-time stats: the current file a
 speed now (x realtime) with its average and peak, word count, audio done, elapsed time, scrolling graphs
 of transcription rate, GPU load and total words, GPU memory and temperature, the transcript as it appears,
 and a list of finished files. It is served only on `127.0.0.1` (nothing leaves your computer), uses an
-Edge or Chrome app window if one is installed (otherwise your default browser), and never stops a
+Edge or Chrome app window if one is installed (otherwise your default browser) that closes itself a couple of seconds after the run ends, and never stops a
 transcription if it can't start. Turn it off with `--no-dash` or `MURMUR_NO_DASH=1`.
 
 ### Speaker labels

@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -21,6 +22,7 @@ from . import __version__
 SAMPLE_S = 1.0     # how often the history graphs get a point
 RATE_WINDOW_S = 6  # the "now" speed is averaged over this long (batched output arrives in bursts)
 HISTORY = 240
+CLOSE_GRACE_S = 2.5  # how long the finished state stays on screen before the window closes
 
 
 def _gpu_stats() -> dict | None:
@@ -55,6 +57,7 @@ class Dash:
         self._stop = threading.Event()
         self.server = None
         self.url = ""
+        self._window = None  # (process, profile dir) of the app window we opened, so we can close it
 
     # ---- updates from the run (all cheap; called from the transcription loop)
     def phase(self, name: str, **kw) -> None:
@@ -98,7 +101,7 @@ class Dash:
         with self.lock:
             self.s["phase"] = "complete"
             self.s["labelling"] = False
-        time.sleep(SAMPLE_S * 1.2)  # let the page pick up the final state before the server goes
+        time.sleep(CLOSE_GRACE_S)  # the page shows COMPLETE for a moment, then the window closes
 
     def fail(self) -> None:
         with self.lock:
@@ -172,7 +175,7 @@ class Dash:
         threading.Thread(target=self.server.serve_forever, daemon=True, name="dash-http").start()
         threading.Thread(target=self._sampler, daemon=True, name="dash-sample").start()
         if open_window:
-            _open_small_window(self.url)
+            self._window = _open_small_window(self.url)
         return self.url
 
     def stop(self) -> None:
@@ -180,10 +183,35 @@ class Dash:
         if self.server:
             self.server.shutdown()
             self.server.server_close()
+        if self._window:
+            _close_window(*self._window)
+            self._window = None
 
 
-def _open_small_window(url: str) -> None:
-    """A compact app-style window (no tabs or address bar) if Edge/Chrome is around, else the default browser."""
+def _close_window(proc, profile: str) -> None:
+    """End the app window's whole process tree, then delete its throwaway profile."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True,
+                           timeout=10, creationflags=0x08000000)
+        else:
+            import signal
+            os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+    shutil.rmtree(profile, ignore_errors=True)
+
+
+def _open_small_window(url: str):
+    """A compact app-style window (no tabs or address bar) if Edge/Chrome is around, else the default browser.
+
+    It gets its own throwaway profile, which makes it a separate browser process that we can close when the
+    run ends. Returns (process, profile dir), or None if we can't close what we opened.
+    """
     size = ["--window-size=520,900", "--window-position=40,40"]
     cands = []
     if sys.platform == "win32":
@@ -195,12 +223,17 @@ def _open_small_window(url: str) -> None:
         cands = [shutil.which(n) for n in ("google-chrome", "chromium", "chromium-browser", "microsoft-edge")]
     for exe in cands:
         if exe and os.path.exists(exe):
+            profile = tempfile.mkdtemp(prefix="murmur-dash-")
             try:
-                subprocess.Popen([exe, f"--app={url}", *size], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return
+                proc = subprocess.Popen(
+                    [exe, f"--app={url}", f"--user-data-dir={profile}", "--no-first-run",
+                     "--no-default-browser-check", *size],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name != "nt")
+                return proc, profile
             except OSError:
-                pass
+                shutil.rmtree(profile, ignore_errors=True)
     webbrowser.open(url)
+    return None
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><title>MURMUR // LIVE</title>
@@ -303,7 +336,7 @@ function draw(s){last=s;const pct=s.file_dur?Math.min(1,s.audio_pos/s.file_dur):
  if(complete){st.textContent='COMPLETE';dot.style.background=dot.style.boxShadow='';dot.style.animation='none'}
  else if(stopped){st.textContent='STOPPED';dot.style.background='var(--am)'}
  else st.textContent=s.phase==='transcribing'?'TRANSCRIBING':s.phase.toUpperCase();}
-async function tick(){try{const r=await fetch('/state',{cache:'no-store'});draw(await r.json());off=0}catch(e){if(++off>2&&last){const done=last.phase==='complete';$('stt').textContent=done?'COMPLETE · OFFLINE':'OFFLINE';$('dot').style.animation='none';$('dot').style.background=done?'var(--gr)':'#f55'}}}
+async function tick(){try{const r=await fetch('/state',{cache:'no-store'});draw(await r.json());off=0}catch(e){if(++off>2&&last){const done=last.phase==='complete';if(done)window.close();$('stt').textContent=done?'COMPLETE · OFFLINE':'OFFLINE';$('dot').style.animation='none';$('dot').style.background=done?'var(--gr)':'#f55'}}}
 tick();setInterval(tick,500);addEventListener('resize',()=>last&&draw(last));
 </script></body></html>
 """
