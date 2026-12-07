@@ -489,6 +489,7 @@ def run(args) -> int:
         try:
             from .dash import Dash
             _DASH = args.dash = Dash(model_name, "", len(todo))
+            args.dash.set_queue([f.name for f in todo])
             args.dash.phase("loading model")
             log(f"-> live dashboard: {args.dash.start(open_window=not os.environ.get('MURMUR_DASH_NO_OPEN'))}")
         except Exception as e:  # the dashboard is a nicety; never let it stop a transcription

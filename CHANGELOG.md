@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Dashboard redesigned as a dark glass UI: progress and time-left rings, file queue, live speed wave,
+  throughput bars, stat tiles, live transcript and a GPU gauge.
+
 - The live dashboard window closes itself when the run ends.
 - Live dashboard: a small local window with real-time speed, word count, current file, GPU stats and
   scrolling graphs while a run is in progress. `--no-dash` or `MURMUR_NO_DASH=1` turns it off.
