@@ -23,6 +23,7 @@ SAMPLE_S = 1.0     # how often the history graphs get a point
 RATE_WINDOW_S = 6  # the "now" speed is averaged over this long (batched output arrives in bursts)
 HISTORY = 240
 CLOSE_GRACE_S = 2.5  # how long the finished state stays on screen before the window closes
+MIN_VISIBLE_S = 12.0  # the window stays up at least this long after opening, so a quick run can still be seen
 
 
 def _gpu_stats() -> dict | None:
@@ -57,6 +58,7 @@ class Dash:
         self._stop = threading.Event()
         self.server = None
         self.url = ""
+        self._opened = time.time()
         self._window = None  # (process, profile dir) of the app window we opened, so we can close it
 
     # ---- updates from the run (all cheap; called from the transcription loop)
@@ -105,7 +107,8 @@ class Dash:
         with self.lock:
             self.s["phase"] = "complete"
             self.s["labelling"] = False
-        time.sleep(CLOSE_GRACE_S)  # the page shows COMPLETE for a moment, then the window closes
+        # the page shows COMPLETE for a moment (and a short run's window stays up long enough to be seen)
+        time.sleep(max(CLOSE_GRACE_S, MIN_VISIBLE_S - (time.time() - self._opened)) if self._window else CLOSE_GRACE_S)
 
     def fail(self) -> None:
         with self.lock:
@@ -180,6 +183,7 @@ class Dash:
         threading.Thread(target=self._sampler, daemon=True, name="dash-sample").start()
         if open_window:
             self._window = _open_small_window(self.url)
+            self._opened = time.time()
         return self.url
 
     def stop(self) -> None:
