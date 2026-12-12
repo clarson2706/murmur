@@ -21,7 +21,7 @@ lecture.json
 
 - **Fast.** About 100x realtime on a mid-range GPU (RTX 3060 Ti), with batched GPU inference,
   int8 weights and a pipelined CPU stage. Details are in [How it's fast](#how-its-fast).
-- **Accurate.** Whisper large-v3-turbo with beam search scored 0.8% word error rate in our tests.
+- **Accurate.** Whisper large-v3-turbo with beam search scored 0.8% word error rate on clean lecture audio, and 11.7-16.3% on hard public benchmarks (noisy meetings, earnings calls) where the best open models land around 13-17%; see `tools/bench.py`.
   Every default was benchmarked: settings that saved time but lost accuracy were left out.
 - **Private.** Fully offline after a one-time model download. Your recordings stay on your machine.
 - **Reads almost anything.** mp3, m4a, wav, flac, ogg, opus, aac, wma, Apple Voice Memos (`.qta`),

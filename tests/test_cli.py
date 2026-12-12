@@ -250,3 +250,30 @@ def test_dash_serves_state_and_page_on_localhost_only():
         assert url.startswith("http://127.0.0.1:")
     finally:
         d.stop()
+
+
+# ---------------------------------------------------------------- accuracy helpers
+
+def test_collapse_repeats_trims_loops_but_keeps_normal_text():
+    from murmur import accuracy
+    assert accuracy.collapse_repeats("and and and and and then we left") == "and and and then we left"
+    assert accuracy.collapse_repeats("thank you thank you thank you thank you thank you") == "thank you thank you thank you"
+    assert accuracy.collapse_repeats("no no we said no") == "no no we said no"
+
+
+def test_tidy_drops_invented_phrase_only_when_unsure():
+    from murmur import accuracy
+    sure = {"text": "Thank you.", "_lp": -0.2, "_ns": 0.0}
+    unsure = {"text": "Thank you.", "_lp": -1.4, "_ns": 0.1}
+    assert accuracy.tidy([sure]) == [sure]
+    assert accuracy.tidy([unsure]) == []
+
+
+def test_vad_threshold_defaults_by_model():
+    import argparse
+    from murmur import accuracy
+    ns = argparse.Namespace()
+    assert accuracy.Opts.from_args(ns, large=False).vad_threshold == 0.35
+    assert accuracy.Opts.from_args(ns, large=True).vad_threshold == 0.5
+    ns = argparse.Namespace(x_vad_threshold=0.2)
+    assert accuracy.Opts.from_args(ns, large=False).vad_threshold == 0.2

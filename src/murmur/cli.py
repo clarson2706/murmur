@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from . import __version__
+from . import __version__, accuracy
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
@@ -140,13 +140,13 @@ def install_parallel_vad(workers: int) -> None:
     fv.get_speech_timestamps = parallel
 
 
-def prepare_audio(src: Path, batched: bool):
+def prepare_audio(src: Path, batched: bool, acc: accuracy.Opts):
     """Decode, and in batched mode pre-run VAD. Runs on a background thread for the next file."""
     from faster_whisper import decode_audio
     import faster_whisper.vad as fv
     audio = decode_audio(str(src), sampling_rate=SR)
-    if batched:  # the same options BatchedInferencePipeline builds internally, so the cache hits
-        opts = fv.VadOptions(max_speech_duration_s=30, min_silence_duration_ms=160)
+    if batched:  # the same options the pipeline is given in transcribe_audio, so the cache hits
+        opts = accuracy.vad_options(acc)
         _VAD_CACHE[id(audio)] = (audio, opts, fv.get_speech_timestamps(audio, opts))
     return audio
 
@@ -284,7 +284,8 @@ def write_outputs(src: Path, stem: Path, segments: list[dict], info: dict, forma
                 f"{fmt_ts(c['start'], True).replace(',', '.')} --> {fmt_ts(c['end'], True).replace(',', '.')}\n"
                 f"{txt}\n" for c, txt in zip(subs, labelled(subs))))
     if "json" in formats:
-        segs = segments if keep_words else [{k: v for k, v in s.items() if k != "words"} for s in segments]
+        segs = [{k: v for k, v in s.items() if not k.startswith("_") and (keep_words or k != "words")}
+                for s in segments]
         emit("json", json.dumps({"source": src.name, **info, "segments": segs}, indent=1, ensure_ascii=False))
     return written
 
@@ -314,8 +315,10 @@ def load_model(name: str, device: str, compute_type: str | None):
         enable_progress_bars()
 
     def build(dev: str, ct: str | None):
-        # int8 weights + fp16 compute: ~10% faster than float16 with no measured accuracy loss, less VRAM
-        ct = ct or ("int8_float16" if dev == "cuda" else "int8")
+        # float16 scored a little lower WER than int8 weights on two benchmark slices (11.7 vs 11.9, 16.3 vs 16.7)
+        # at the same speed; with under 7 GB of VRAM, int8 weights keep the batch size up instead.
+        g = gpu_info() if dev == "cuda" else None
+        ct = ct or (("float16" if g and g[1] >= 7 else "int8_float16") if dev == "cuda" else "int8")
         log(f"-> loading {name} on {dev} ({ct})")
         return WhisperModel(name, device=dev, compute_type=ct, cpu_threads=os.cpu_count() or 4,
                             local_files_only=cached), dev
@@ -333,6 +336,7 @@ def load_model(name: str, device: str, compute_type: str | None):
 
 
 def transcribe_audio(pipeline, audio, args, model_name: str) -> tuple[list[dict], dict]:
+    acc = args.acc
     kwargs = dict(
         language=None if args.language == "auto" else args.language,
         beam_size=args.beam,
@@ -342,15 +346,19 @@ def transcribe_audio(pipeline, audio, args, model_name: str) -> tuple[list[dict]
     )
     if args.batch_size > 1:
         kwargs["batch_size"] = args.batch_size
+        kwargs["vad_parameters"] = accuracy.vad_options(acc)
     else:
-        kwargs.update(condition_on_previous_text=False, vad_parameters=dict(min_silence_duration_ms=500))
+        kwargs.update(condition_on_previous_text=False,
+                      vad_parameters=dict(threshold=acc.vad_threshold, speech_pad_ms=acc.vad_pad_ms,
+                                          min_silence_duration_ms=500))
     seg_iter, info = pipeline.transcribe(audio, **kwargs)
 
     dash = getattr(args, "dash", None)
     segments: list[dict] = []
     last_report = time.perf_counter()
     for s in seg_iter:
-        item = {"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()}
+        item = {"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip(),
+                "_lp": s.avg_logprob, "_ns": s.no_speech_prob, "_cr": s.compression_ratio}
         if args.need_words and s.words:
             item["words"] = [{"start": round(w.start, 2), "end": round(w.end, 2), "word": w.word,
                               "p": round(w.probability, 3)} for w in s.words]
@@ -361,6 +369,8 @@ def transcribe_audio(pipeline, audio, args, model_name: str) -> tuple[list[dict]
         if now - last_report > 5 and info.duration:
             log(f"   ... {fmt_ts(s.end)} / {fmt_ts(info.duration)} ({s.end / info.duration:.0%})")
             last_report = now
+    if acc.tidy:
+        segments = accuracy.tidy(segments)
     meta = {"duration": round(info.duration, 2), "language": info.language,
             "language_probability": round(info.language_probability, 3), "model": model_name}
     return segments, meta
@@ -430,6 +440,13 @@ def build_parser() -> argparse.ArgumentParser:
     adv.add_argument("-p", "--prompt",
                      help="text hint fed to every chunk. Can fix spelling of unusual names, but in testing it made "
                           "the model skip sentences (WER 0.8%% -> 1.3-9.9%%). Off by default; compare before relying on it")
+    acc = ap.add_argument_group("accuracy (defaults come from tools/bench.py)")
+    acc.add_argument("--vad-threshold", dest="x_vad_threshold", type=float,
+                     help="speech sensitivity 0-1; lower keeps quieter speech (default 0.35 turbo, 0.5 large-v3)")
+    acc.add_argument("--vad-pad", dest="x_vad_pad_ms", type=int, help="ms of padding around speech (default 400)")
+    acc.add_argument("--vad-silence", dest="x_vad_min_silence_ms", type=int, help="ms of pause that may end a chunk (default 160)")
+    acc.add_argument("--tidy", dest="x_tidy", action=argparse.BooleanOptionalAction,
+                     help="collapse runaway repetition and drop invented stock phrases (default on)")
     adv.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     adv.add_argument("--compute-type", help="int8_float16 (default on GPU), float16, int8, float32, ...")
     return ap
@@ -474,13 +491,14 @@ def run(args) -> int:
         args.beam = 1 if args.fast else 5
     if args.batch_size is None:
         args.batch_size = pick_batch_size(model_name, args.fast, g[1] if g else None)
+    args.acc = accuracy.Opts.from_args(args, large=model_name in LARGE_MODELS)
     install_parallel_vad(workers=min(8, os.cpu_count() or 4))
     batched = args.batch_size > 1
 
     from concurrent.futures import ThreadPoolExecutor
     # Decode + VAD the first file while the model loads, then each next file while the GPU works.
     prefetch = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefetch")
-    pending = prefetch.submit(prepare_audio, todo[0], batched)
+    pending = prefetch.submit(prepare_audio, todo[0], batched, args.acc)
     diar_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diarize")
 
     args.dash = None
@@ -516,7 +534,7 @@ def run(args) -> int:
         except Exception as e:
             err = e
         if i < len(todo):
-            pending = prefetch.submit(prepare_audio, todo[i], batched)
+            pending = prefetch.submit(prepare_audio, todo[i], batched, args.acc)
         if audio is None:
             log(f"!! could not read {f.name}: {err}")
             failures += 1
