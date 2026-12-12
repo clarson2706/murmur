@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- More accurate, same speed. On public clips with human transcripts (AMI meetings, LibriSpeech, Earnings22; about
+  58 minutes in two separate slices), turbo's word error rate fell from 18.2% to 16.3% and from 12.2% to 11.7%.
+  - The turbo voice detector is more sensitive (threshold 0.35 instead of 0.5), so quiet speech is kept.
+  - Float16 compute is used on GPUs with 7 GB or more (int8 weights below that). It scored a little better at the same speed.
+  - Runaway repetition is collapsed and stock phrases the model invents on silence are dropped (`--no-tidy` turns it off).
+  - New `--vad-threshold`, `--vad-pad`, `--vad-silence` options.
+- `tools/bench.py` reproduces those numbers: `uv run --with jiwer --with whisper-normalizer python tools/bench.py base:"" mine:"--vad-threshold 0.3"`.
+  Tried and left out because they did not help: overlapping chunks, a large-v3 re-decode of unsure chunks,
+  loudness levelling, denoising.
+
 - Dashboard redesigned as a dark glass UI: progress and time-left rings, file queue, live speed wave,
   throughput bars, stat tiles, live transcript and a GPU gauge.
 
