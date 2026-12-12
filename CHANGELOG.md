@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Dashboard: the glow around the rings is round again (it was clipped to a square), and live numbers now update 30 times a second (GPU stats are read from the driver instead of launching nvidia-smi). The window also stays up at least 12 s so quick runs are visible.
+
 - More accurate, same speed. On public clips with human transcripts (AMI meetings, LibriSpeech, Earnings22; about
   58 minutes in two separate slices), turbo's word error rate fell from 18.2% to 16.3% and from 12.2% to 11.7%.
   - The turbo voice detector is more sensitive (threshold 0.35 instead of 0.5), so quiet speech is kept.

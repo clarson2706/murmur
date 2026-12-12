@@ -19,11 +19,55 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import __version__
 
+UPDATE_HZ = 30     # how often live numbers (GPU, speed, progress) refresh
 SAMPLE_S = 1.0     # how often the history graphs get a point
 RATE_WINDOW_S = 6  # the "now" speed is averaged over this long (batched output arrives in bursts)
 HISTORY = 240
 CLOSE_GRACE_S = 2.5  # how long the finished state stays on screen before the window closes
 MIN_VISIBLE_S = 12.0  # the window stays up at least this long after opening, so a quick run can still be seen
+
+
+class _Nvml:
+    """GPU stats straight from the driver's NVML library: microseconds per read, so 30 Hz is free
+    (launching nvidia-smi takes ~100 ms). Falls back to nvidia-smi if the library isn't there."""
+
+    def __init__(self):
+        import ctypes
+        names = (["nvml.dll", r"C:\Windows\System32\nvml.dll", r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll"]
+                 if os.name == "nt" else ["libnvidia-ml.so.1"])
+        lib = None
+        for n in names:
+            try:
+                lib = ctypes.CDLL(n)
+                break
+            except OSError:
+                continue
+        if lib is None or lib.nvmlInit_v2() != 0:
+            raise OSError("NVML not available")
+        h = ctypes.c_void_p()
+        if lib.nvmlDeviceGetHandleByIndex_v2(0, ctypes.byref(h)) != 0:
+            raise OSError("no GPU")
+        self.c, self.lib, self.h = ctypes, lib, h
+        buf = ctypes.create_string_buffer(96)
+        lib.nvmlDeviceGetName(h, buf, 96)
+        self.name = buf.value.decode(errors="replace")
+
+        class Util(ctypes.Structure):
+            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+        class Mem(ctypes.Structure):
+            _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+        self.Util, self.Mem = Util, Mem
+
+    def read(self) -> dict:
+        c, lib, h = self.c, self.lib, self.h
+        u, m, t, p = self.Util(), self.Mem(), c.c_uint(), c.c_uint()
+        lib.nvmlDeviceGetUtilizationRates(h, c.byref(u))
+        lib.nvmlDeviceGetMemoryInfo(h, c.byref(m))
+        lib.nvmlDeviceGetTemperature(h, 0, c.byref(t))
+        lib.nvmlDeviceGetPowerUsage(h, c.byref(p))
+        return {"name": self.name, "util": float(u.gpu), "mem_used": m.used / 1048576, "mem_total": m.total / 1048576,
+                "temp": float(t.value), "power": p.value / 1000}
 
 
 def _gpu_stats() -> dict | None:
@@ -138,16 +182,27 @@ class Dash:
     gpu: dict | None = None
 
     def _sampler(self) -> None:
+        try:
+            nvml = _Nvml()
+        except Exception:
+            nvml = None
+        period, next_point = 1.0 / UPDATE_HZ, 0.0
         while not self._stop.is_set():
-            self.gpu = _gpu_stats()
-            with self.lock:
-                rt = self._rt_now()
-                self.s["peak_rt"] = max(self.s["peak_rt"], rt)
-                g = self.gpu or {}
-                self.history.append({"t": round(time.time() - self.t0, 1), "rt": round(rt, 1),
-                                     "util": g.get("util"), "mem": g.get("mem_used"),
-                                     "words": self.s["total_words"]})
-            self._stop.wait(SAMPLE_S)
+            now = time.time()
+            try:
+                self.gpu = nvml.read() if nvml else (_gpu_stats() if now >= next_point else self.gpu)
+            except Exception:
+                self.gpu = None
+            if now >= next_point:   # the history graphs get one point a second
+                next_point = now + SAMPLE_S
+                with self.lock:
+                    rt = self._rt_now()
+                    self.s["peak_rt"] = max(self.s["peak_rt"], rt)
+                    g = self.gpu or {}
+                    self.history.append({"t": round(now - self.t0, 1), "rt": round(rt, 1),
+                                         "util": g.get("util"), "mem": g.get("mem_used"),
+                                         "words": self.s["total_words"]})
+            self._stop.wait(max(0.0, period - (time.time() - now)))
 
     # ---- server
     def start(self, open_window: bool = True) -> str:
@@ -279,7 +334,7 @@ canvas{display:block;width:100%}
 .right{text-align:right}.right .d{font-size:12px;font-weight:600}.right .w{color:var(--dim);font-size:10px}
 .big{font-size:30px;font-weight:700;line-height:1;margin:6px 0 2px}
 .big u{text-decoration:none;font-size:13px;color:var(--cy);font-weight:600;margin-left:3px}
-.ringbox{position:relative;width:104px;height:104px;margin:2px auto 0}.ringbox canvas{width:104px;height:104px}
+.ringbox{position:relative;width:104px;height:104px;margin:2px auto 0}.ringbox canvas{position:absolute;left:-18px;top:-18px;width:calc(100% + 36px);height:calc(100% + 36px);pointer-events:none}
 .ringbox .c{position:absolute;inset:0;display:grid;place-content:center;text-align:center}
 .ringbox .c b{font-size:21px;line-height:1.05;letter-spacing:.01em}.ringbox .c span{font-size:9px;color:var(--dim)}
 .two{display:flex;justify-content:space-between;margin-top:6px}.two div{text-align:center;flex:1}.two b{display:block;font-size:15px}
@@ -323,10 +378,10 @@ canvas{display:block;width:100%}
   <div style="margin-top:8px"><span class="pill"><span class="dot" id="dot"></span><span id="stt">LINKING</span></span></div></div>
 
  <div class="card"><div class="h">Progress <small id="fof">&nbsp;</small></div>
-  <div class="ringbox"><canvas id="r1" width="104" height="104"></canvas><div class="c"><b id="pct">0%</b><span id="pmsg">Waiting</span></div></div>
+  <div class="ringbox"><canvas id="r1"></canvas><div class="c"><b id="pct">0%</b><span id="pmsg">Waiting</span></div></div>
   <div class="two"><div><b id="wf">0</b><span class="sm">Words</span></div><div><b id="sg">0</b><span class="sm">Segments</span></div></div></div>
  <div class="card"><div class="h">Time Left <small id="fnm">&nbsp;</small></div>
-  <div class="ringbox"><canvas id="r2" width="104" height="104"></canvas><div class="c"><b id="eta">—</b><span id="etas">ETA</span></div></div>
+  <div class="ringbox"><canvas id="r2"></canvas><div class="c"><b id="eta">—</b><span id="etas">ETA</span></div></div>
   <div class="two"><div><b id="aud">0:00</b><span class="sm">Audio</span></div><div><b id="el">0:00</b><span class="sm">Elapsed</span></div></div></div>
 
  <div class="card"><div class="h">Files <small id="fq">&nbsp;</small><span class="lab" id="lab">LABELLING</span></div><div id="queue"></div></div>
@@ -338,7 +393,7 @@ canvas{display:block;width:100%}
 
  <div class="card"><div class="h">Live Transcript <small id="nseg">&nbsp;</small></div><div id="recent"></div></div>
  <div class="card"><div class="h">GPU <small id="gname">&nbsp;</small></div>
-  <div class="ringbox" style="width:84px;height:84px"><canvas id="r3" width="84" height="84" style="width:84px;height:84px"></canvas><div class="c"><b id="gu" style="font-size:17px">—</b><span>load</span></div></div>
+  <div class="ringbox" style="width:84px;height:84px"><canvas id="r3"></canvas><div class="c"><b id="gu" style="font-size:17px">—</b><span>load</span></div></div>
   <div style="margin-top:8px"><div class="kv"><span>VRAM</span><b id="vram">—</b></div><div class="bar"><i id="vb" style="background:linear-gradient(90deg,#4c8dff,#8b6cff)"></i></div>
   <div class="kv"><span>Temp</span><b id="temp">—</b></div><div class="bar"><i id="tb" style="background:linear-gradient(90deg,#34d399,#ff8a3d)"></i></div>
   <div class="kv"><span>Power</span><b id="pw">—</b></div></div></div>
@@ -349,7 +404,7 @@ const ts=s=>{s=Math.max(0,Math.round(s));const h=Math.floor(s/3600),m=Math.floor
 const fmt=n=>Math.round(n).toLocaleString(),esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 function cv(c){const r=devicePixelRatio||1,w=c.clientWidth,h=c.clientHeight;if(c.width!==Math.round(w*r)||c.height!==Math.round(h*r)){c.width=Math.round(w*r);c.height=Math.round(h*r)}
  const g=c.getContext('2d');g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);return[g,w,h]}
-function ring(id,p,c1,c2,lw){const c=$(id),[g,w,h]=cv(c),R=Math.min(w,h)/2-lw/2-2,cx=w/2,cy=h/2;
+function ring(id,p,c1,c2,lw){const c=$(id),[g,w,h]=cv(c),R=(Math.min(w,h)-36)/2-lw/2,cx=w/2,cy=h/2;
  g.lineWidth=lw;g.lineCap='round';g.strokeStyle='rgba(255,255,255,.08)';g.beginPath();g.arc(cx,cy,R,0,7);g.stroke();
  if(p<=0)return;const gr=g.createLinearGradient(0,0,w,h);gr.addColorStop(0,c1);gr.addColorStop(1,c2);
  g.strokeStyle=gr;g.shadowColor=c1;g.shadowBlur=12;g.beginPath();g.arc(cx,cy,R,-Math.PI/2,-Math.PI/2+Math.PI*2*Math.min(p,.999));g.stroke()}
@@ -368,8 +423,8 @@ function bars(id,vals){const[g,w,h]=cv($(id)),n=vals.length,m=Math.max(1,...vals
  g.fillStyle='#7d8aa6';g.font='9px Segoe UI';g.textAlign='left';g.fillText('-60s',4,h-4);g.textAlign='right';g.fillText('now',w-4,h-4)}
 const IC={w:'<path d="M4 6h16M4 12h10M4 18h14"/>',s:'<path d="M5 5h14v10H9l-4 4z"/>',a:'<path d="M3 12h3l3-8 4 16 3-8h5"/>',p:'<circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6M17 11a3 3 0 0 0 0-6"/>',m:'<rect x="6" y="3" width="12" height="18" rx="2"/><path d="M9 8h6"/>',d:'<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h2M7 14h6"/>'};
 const tile=(k,v,l)=>'<div class="tile"><svg viewBox="0 0 24 24">'+IC[k]+'</svg><b>'+esc(v)+'</b><span>'+l+'</span></div>';
-let last=null,off=0;
-function draw(s){last=s;const done=s.phase==='complete',lab=s.labelling,pct=done?1:(s.file_dur?Math.min(1,s.audio_pos/s.file_dur):0);
+let last=null,off=0,shown=0;const HC={};const H=(id,h)=>{if(HC[id]!==h){HC[id]=h;$(id).innerHTML=h}};
+function draw(s){last=s;const done=s.phase==='complete',lab=s.labelling,tgt=done?1:(s.file_dur?Math.min(1,s.audio_pos/s.file_dur):0);shown=Math.abs(tgt-shown)<.0005||tgt<shown?tgt:shown+(tgt-shown)*.35;const pct=shown;
  const hr=new Date().getHours();$('greet').textContent=hr<12?'Good morning,':hr<18?'Good afternoon,':'Good evening,';
  $('tag').textContent=done?'All done.':lab?'Telling voices apart…':s.phase==='transcribing'?'Listening, fast and private.':'Getting ready…';
  const d=new Date();$('date').textContent=d.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});$('wk').textContent=d.toLocaleDateString(undefined,{weekday:'long'})+' · '+d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
@@ -383,22 +438,22 @@ function draw(s){last=s;const done=s.phase==='complete',lab=s.labelling,pct=done
  $('aud').textContent=ts(s.total_audio+(done?0:s.audio_pos));$('el').textContent=ts(s.elapsed);
  // queue
  const q=s.queue&&s.queue.length?s.queue:(s.file?[s.file]:[]),cur=Math.max(0,s.file_index-1),st=Math.min(Math.max(0,cur-1),Math.max(0,q.length-4));
- $('queue').innerHTML=q.slice(st,st+4).map((n,k)=>{const i=st+k,isDone=done||i<cur,isCur=!done&&i===cur&&s.phase!=='ready'&&s.phase!=='loading model';
-  return '<div class="row '+(isDone?'done':isCur?'cur':'')+'"><span class="ck">✓</span><span class="t">'+esc(n)+'</span><span class="badge '+(isDone?'b-d':isCur?'b-c':'b-q')+'">'+(isDone?'Done':isCur?(lab?'Labelling':'Running'):'Queued')+'</span></div>'}).join('')||'<span class="mut">no files yet</span>';
+ H('queue',q.slice(st,st+4).map((n,k)=>{const i=st+k,isDone=done||i<cur,isCur=!done&&i===cur&&s.phase!=='ready'&&s.phase!=='loading model';
+  return '<div class="row '+(isDone?'done':isCur?'cur':'')+'"><span class="ck">✓</span><span class="t">'+esc(n)+'</span><span class="badge '+(isDone?'b-d':isCur?'b-c':'b-q')+'">'+(isDone?'Done':isCur?(lab?'Labelling':'Running'):'Queued')+'</span></div>'}).join('')||'<span class="mut">no files yet</span>');
  $('fq').textContent=q.length>4?q.length+' total':'';$('lab').classList.toggle('on',lab);
  // speed wave
  const nowv=live==null?0:live;$('mood').textContent=done?'Finished':lab?'Labelling speakers':nowv>80?'Blazing':nowv>30?'Cruising':nowv>0?'Steady':'Idle';
  line('wave',rts,'#8fd0ff',false);$('favg').textContent=s.rt_file?s.rt_file.toFixed(0)+'x':'—';$('rt2').textContent=live==null?'—':live.toFixed(0)+'x';
  // bars: last 12 buckets of ~5 samples
  const B=12,sz=5,bk=[];for(let i=0;i<B;i++){const hi=rts.length-(B-1-i)*sz,lo=hi-sz,seg=rts.slice(Math.max(0,lo),Math.max(0,hi));bk.push(seg.length?seg.reduce((a,b)=>a+(b||0),0)/seg.length:0)}bars('bars',bk);
- $('tiles').innerHTML=tile('w',fmt(s.total_words),'Words')+tile('s',fmt(s.segments),'Segments')+tile('a',ts(s.total_audio+(done?0:s.audio_pos)),'Audio')+tile('p',s.speakers||'—','Speakers')+tile('m',(s.model||'—').replace('large-',''),'Model')+tile('d',(s.device||'—').toUpperCase(),'Device');
+ H('tiles',tile('w',fmt(s.total_words),'Words')+tile('s',fmt(s.segments),'Segments')+tile('a',ts(s.total_audio+(done?0:s.audio_pos)),'Audio')+tile('p',s.speakers||'—','Speakers')+tile('m',(s.model||'—').replace('large-',''),'Model')+tile('d',(s.device||'—').toUpperCase(),'Device'));
  const cols=['#4c8dff','#8b6cff','#ff8a3d','#34d399'];
- $('recent').innerHTML=s.recent.map((r,i)=>'<div class="ev"><i style="background:'+cols[i%4]+'"></i><span class="x">'+esc(r.text)+'</span><em>'+ts(r.t)+'</em></div>').join('')||'<span class="mut">waiting for speech…</span>';$('nseg').textContent=s.segments?s.segments+' segments':'';
+ H('recent',s.recent.map((r,i)=>'<div class="ev"><i style="background:'+cols[i%4]+'"></i><span class="x">'+esc(r.text)+'</span><em>'+ts(r.t)+'</em></div>').join('')||'<span class="mut">waiting for speech…</span>');$('nseg').textContent=s.segments?s.segments+' segments':'';
  const g=s.gpu;if(g){$('gname').textContent=g.name.replace('NVIDIA GeForce ','');$('gu').textContent=Math.round(g.util||0)+'%';ring('r3',(g.util||0)/100,'#4c8dff','#ff8a3d',8);
   const u=g.mem_used/g.mem_total;$('vram').textContent=(g.mem_used/1024).toFixed(1)+' / '+(g.mem_total/1024).toFixed(1)+' GB';$('vb').style.width=(u*100)+'%';
   $('temp').textContent=Math.round(g.temp)+'°C';$('tb').style.width=Math.min(100,g.temp)+'%';$('pw').textContent=(g.power||0).toFixed(0)+' W'}else{$('gname').textContent='no NVIDIA GPU';$('gu').textContent='—'}
  const dot=$('dot');if(done){$('stt').textContent='COMPLETE';dot.style.animation='none'}else if(s.phase==='stopped'){$('stt').textContent='STOPPED';dot.style.background='var(--or)'}else $('stt').textContent=lab?'LABELLING':s.phase==='transcribing'?'TRANSCRIBING':s.phase.toUpperCase()}
 async function tick(){try{const r=await fetch('/state',{cache:'no-store'});draw(await r.json());off=0}catch(e){if(++off>2&&last){const done=last.phase==='complete';if(done)window.close();$('stt').textContent=done?'COMPLETE · OFFLINE':'OFFLINE';$('dot').style.animation='none';$('dot').style.background=done?'var(--gr)':'var(--rd)'}}}
-tick();setInterval(tick,500);addEventListener('resize',()=>last&&draw(last));
+const loop=async()=>{const t=performance.now();await tick();setTimeout(loop,Math.max(0,1000/30-(performance.now()-t)))};loop();addEventListener('resize',()=>last&&draw(last));
 </script></body></html>
 """
